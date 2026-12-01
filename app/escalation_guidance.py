@@ -20,6 +20,8 @@ def select_escalation_guidance(
 
 def _failure_mode(incident: Dict[str, Any], diagnostics: Dict[str, Any]) -> str:
     remediation = diagnostics.get("remediation") or {}
+    if remediation.get("reason") == "Provider action outcome is uncertain":
+        return "action_outcome_uncertain"
     if remediation.get("reason") == "Global remediation kill switch is enabled":
         return "remediation_disabled"
     if remediation.get("reason") == "Recent remediation activity is still within cooldown window":
@@ -60,6 +62,15 @@ def _all_http_checks_ok(diagnostics: Dict[str, Any]) -> bool:
 
 
 GUIDANCE: Dict[str, Dict[str, Any]] = {
+    "action_outcome_uncertain": {
+        "title": "Provider Action Requires Review",
+        "recommended_next_step": "Confirm the action outcome in the provider's activity history.",
+        "checklist": [
+            "Match the action attempt and timestamp to the provider's activity records.",
+            "Record the confirmed outcome using the reconciliation command in the runbook.",
+            "Leave the action uncertain if the provider records are inconclusive.",
+        ],
+    },
     "dns": {
         "title": "DNS Escalation",
         "recommended_next_step": "Check Cloudflare DNS records and recent zone changes before retrying automated remediation.",

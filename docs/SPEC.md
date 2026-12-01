@@ -1,59 +1,108 @@
-# Docker Data Volume Spec
+# HCWW Incident Agent Release Backlog
 
-## Goal
+Both mutating playbooks should stay disabled in production until the staged
+rollout gates below pass. Checked tasks are implemented.
 
-Make Docker startup work out of the box on a fresh VM without requiring manual
-ownership fixes for a host bind-mounted `./data` directory.
+## P0. Make event processing durable and ordered
 
-The previous Compose setup mounted `./data:/app/data` while the container ran as
-the non-root `hcww` user. On a VM, that host directory can be owned by a
-different UID, causing SQLite startup to fail with `unable to open database
-file`. A Docker-managed named volume avoids host UID mismatch while preserving
-database durability.
+- [x] Persist each accepted source event ID in SQLite in the incident claim
+  transaction. Backfill the latest known event IDs from existing incident rows.
+  Keep event IDs for the lifetime of their incident.
+- [x] Enqueue each accepted event in the same transaction as its event ID.
+- [ ] Validate incident retention against the workflow's retry window in staging.
+- [x] Return HTTP 202 after the transaction commits. Run incident processing in
+  a single worker that resumes interrupted jobs with mutations suppressed.
+- [x] Serialize processing through the single worker. Compare Better Stack
+  timestamps in UTC and reject older alerts. For equal timestamps, use arrival
+  order. Guard state changes and reserve actions atomically with current-event,
+  cooldown, and retry checks.
+- [x] Mark interrupted action attempts uncertain and escalate. Block further
+  mutations until an operator records a confirmed provider outcome.
 
-## Step 1: Use A Docker-Managed Named Volume
+**Acceptance.** Test a current database upgrade, an older event retried after
+a newer event, concurrent outage and recovery events, and restarts both before
+and after an external action. A retry must preserve the original job and must
+never trigger a second mutation for an action with an uncertain outcome.
 
-Status: Complete.
+## P0. Deliver Teams updates reliably
 
-- Replace the host bind mount with a named volume mounted at `/app/data`.
-- Keep `HCWW_AGENT_DB_PATH=/app/data/agent_state.db` in Compose.
-- Define the named volume at the top level of `docker-compose.yml`.
+- [x] Persist workflow lifecycle updates with stable delivery IDs and the
+  original Teams reply target. Commit state-changing phases and their updates
+  together.
+- [x] Provide authenticated retrieval and acknowledgement endpoints. Document
+  the contract and check queued lifecycle phases in asynchronous drills.
+- [x] Track delivery attempts and expose failures or uncertain outcomes for
+  reconciliation. Make repeated acknowledgements safe and preserve phase order
+  within a thread.
+- [x] Verify the live Better Stack and Teams workflow in staging. Confirm
+  acknowledgement, diagnosis, and final status appear in the originating thread,
+  interrupt a delivery, and confirm that workflow retries and loop suppression
+  behave as expected.
 
-## Step 2: Update Operator Documentation
+**Local acceptance.** Tests cover persisted delivery across reinitialization,
+thread ordering, reply target preservation, authentication, expired claims,
+reconciliation, and repeated acknowledgements.
 
-Status: Complete.
+**Reported drill results.** All four scenarios resolved with zero remediation
+attempts. Self-recovery passed 7/7 checks, DNS failure 6/6, contact down 5/5,
+and duplicate event 3/3.
 
-- Update Docker deployment notes to describe the named volume.
-- Remove the requirement to make host `./data` writable by the container user.
-- Update backup guidance to copy the database out of the running/stopped
-  Compose service instead of assuming a host path.
+## P0. Tighten network boundaries
 
-## Step 3: Update Tests
+- [ ] Bind Compose to loopback for a host reverse proxy, or use a private network
+  for a containerized proxy. Align the runbook with the chosen default.
+- [ ] Validate every diagnostic redirect before following it. Enforce the public
+  IP policy against the destination actually used for each connection, while
+  preserving hostname and TLS certificate verification.
+- [ ] Set bounds on redirect hops, response bytes, and total probe duration.
+  Keep the diagnostic excerpt limit separate from the bytes inspected for
+  expected content.
 
-Status: Complete.
+**Acceptance.** Verify that only the intended webhook route is publicly
+reachable through the proxy. Use controlled transport tests to verify that a
+disallowed origin or address is rejected before a connection and that oversized
+or slow responses terminate within the configured limits.
 
-- Update packaging-hardening tests to assert Compose uses the named volume.
-- Keep tests proving the local `.env.example` uses a host-relative DB path.
+## P0. Verify recovery before closing incidents
 
-## Step 4: Validate And Publish
+- [ ] Always probe the alert's monitor URL alongside configured smoke routes.
+  Record Better Stack recovery independently from local verification and keep
+  incidents open or escalate when required probes fail.
+- [ ] Distinguish redeploy trigger acceptance, deployment completion, and public
+  site recovery. Where completion status is available, poll it with a deadline
+  before verifying the site. Where it is unavailable, record that limitation
+  and use a bounded readiness window for public probes.
+- [ ] Stop subsequent mutations as soon as required probes pass, including
+  after an ambiguous provider response. Keep provider action results separate
+  from site recovery in the audit trail.
 
-Status: Complete.
+**Acceptance.** Test a healthy smoke URL with an unhealthy monitor URL, a
+recovery alert with failing probes, delayed deployment readiness, expiration of
+the verification window, and restored service after an ambiguous action response.
 
-- Run the unit test suite.
-- Commit the tracked changes.
-- Push the branch.
-- Confirm the branch is clean and synced before asking for the next step.
+## P1. Automate checks and bound notifier memory
 
-## Acceptance Criteria
+- [ ] Add CI for the isolated Python suite, Compose validation, and a container
+  startup smoke check using a fresh named volume and synthetic settings.
+- [ ] Remove production reliance on the unbounded notifier message history.
+  Use a recording fake for tests and persisted delivery records for operations.
 
-- `docker compose up -d --build` no longer depends on host `./data` ownership.
-- SQLite still writes to persistent `/app/data` storage inside the container.
-- Backup documentation explains how to retrieve the database from the Compose
-  service or named volume.
-- Tests pass.
+**Acceptance.** CI fails on a test regression or failed container startup.
+The container runs as the intended non-root user, writes SQLite state to the
+named volume, and retains data across container recreation. Processing repeated
+alerts does not grow an in-memory message history.
 
-## Validation Results
+## Release gates
 
-Status: Complete.
+- [ ] Deploy to staging in diagnostics-only mode after the P0 tasks pass their
+  automated checks. Run the recovery, DNS, contact, duplicate-delivery, and
+  Teams threading drills.
+- [ ] Restore a backup into staging and verify the incident and audit history.
+  Exercise the kill switch and verify it blocks external mutations.
+- [ ] Enable cache purge and redeploy separately in supervised staging drills.
+  Verify the expected provider action, public recovery checks, Teams updates,
+  and persisted audit records for each playbook.
+- [ ] Record the commit, configuration, drill results, and rollback steps before
+  enabling either playbook for unattended production use.
 
-- `python3 -m unittest discover -s tests` passes.
+See [OPERATIONS.md](OPERATIONS.md) for deployment and drill commands.

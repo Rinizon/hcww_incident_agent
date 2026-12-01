@@ -8,6 +8,8 @@ from contextlib import redirect_stdout
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Optional
+from unittest.mock import patch
+from urllib.error import URLError
 
 os.environ["HCWW_SKIP_DOTENV"] = "1"
 
@@ -37,7 +39,6 @@ from tools.drill_agent import (
     load_payload,
     main as drill_main,
     request_from_payload_file,
-    run_request,
     run_scenario,
 )
 from tools.retention import main as retention_main
@@ -303,10 +304,11 @@ class ApplicationTestCase(unittest.TestCase):
         app: IncidentAgentApplication,
         body: bytes,
         headers: dict,
+        path: str = "/webhooks/teams/betterstack",
     ) -> tuple[int, dict]:
         handler_class = create_http_handler(app)
         handler = handler_class.__new__(handler_class)
-        handler.path = "/webhooks/teams/betterstack"
+        handler.path = path
         handler.headers = headers
         handler.rfile = io.BytesIO(body)
         captured = {}
@@ -800,6 +802,142 @@ class ApplicationTestCase(unittest.TestCase):
 
         self.assertEqual(status, 202)
         self.assertEqual(body["status"], "accepted")
+        self.assertTrue(body["processing_pending"])
+        self.assertEqual(self.fetch_calls, {})
+        self.assertTrue(self.app.process_next_job())
+        self.assertFalse(self.app.process_next_job())
+
+    def test_admin_incident_status_stays_consistent_if_worker_finishes_during_read(self) -> None:
+        headers = {"X-HCWW-Admin-Secret": "admin-secret"}
+        _, body = self.app.handle_webhook(
+            headers={"X-HCWW-Workflow-Secret": "test-secret"},
+            body=json.dumps(self.load_fixture("contact_down.json")).encode("utf-8"),
+            enqueue_only=True,
+        )
+        incident_id = body["incident"]["incident_id"]
+        redact_incident = self.app._redact_incident
+
+        def finish_before_redacting(incident: dict) -> dict:
+            self.assertTrue(self.app.process_next_job())
+            return redact_incident(incident)
+
+        with patch.object(self.app, "_redact_incident", side_effect=finish_before_redacting):
+            pending = self.app.handle_admin_get_incident(headers, incident_id)
+        completed = self.app.handle_admin_get_incident(headers, incident_id)
+
+        self.assertTrue(pending["processing_pending"])
+        self.assertFalse(completed["processing_pending"])
+        self.assertIn(completed["current_status"], {"resolved", "escalated"})
+
+    def test_worker_resumes_interrupted_job_without_mutating(self) -> None:
+        payload = self.load_fixture("edge_down.json")
+        payload["betterstack"]["monitor_url"] = "https://hcww.net/redeploy-fail/"
+        status, response = self.app.handle_webhook(
+            {"X-HCWW-Workflow-Secret": "test-secret"},
+            json.dumps(payload).encode("utf-8"),
+            enqueue_only=True,
+        )
+        self.assertEqual(status, 202)
+        self.assertFalse(self.app.store.start_next_incident_job()["interrupted"])
+
+        self.app.store.initialize()
+        self.assertTrue(self.app.process_next_job())
+        self.assertFalse(self.app.process_next_job())
+        incident = self.app.get_incident(response["incident"]["incident_id"])
+        self.assertEqual(incident["current_status"], "escalated")
+        self.assertEqual(incident["action_attempts"], [])
+
+    def test_worker_blocks_new_mutations_until_interrupted_action_is_reconciled(self) -> None:
+        payload = self.load_fixture("edge_down.json")
+        payload["betterstack"]["monitor_url"] = "https://hcww.net/redeploy-fail/"
+        headers = {"X-HCWW-Workflow-Secret": "test-secret"}
+        _, response = self.app.handle_webhook(
+            headers, json.dumps(payload).encode(), enqueue_only=True
+        )
+        incident_id = response["incident"]["incident_id"]
+        self.app.store.start_next_incident_job()
+        action_id = self.app.store.start_action_attempt(
+            incident_id, "cloudflare_cache_purge", "cache_purge", {}
+        )
+
+        newer = {**payload, "event_id": "newer-event"}
+        self.app.handle_webhook(headers, json.dumps(newer).encode(), enqueue_only=True)
+        self.assertTrue(self.app.process_next_job())
+        self.assertTrue(self.app.process_next_job())
+        incident = self.app.get_incident(incident_id)
+        self.assertEqual(incident["current_status"], "escalated")
+        self.assertEqual(
+            [attempt["status"] for attempt in incident["action_attempts"]], ["uncertain"]
+        )
+        self.assertTrue(
+            self.app.store.reconcile_uncertain_action(action_id, "failed", "Provider log #123")
+        )
+        self.assertFalse(
+            self.app.store.reconcile_uncertain_action(action_id, "succeeded", "Provider log #456")
+        )
+        audit = self.app.store.list_audit_events(incident_id)
+        self.assertIn("action.outcome_reconciled", [event["event_type"] for event in audit])
+
+    def test_teams_delivery_survives_restart_and_preserves_thread_order(self) -> None:
+        payload = self.load_fixture("edge_down.json")
+        workflow = {"X-HCWW-Workflow-Secret": "test-secret"}
+        admin = {"X-HCWW-Admin-Secret": "admin-secret"}
+        _, response = self.app.handle_webhook(
+            workflow, json.dumps(payload).encode(), enqueue_only=True
+        )
+        self.assertTrue(self.app.process_next_job())
+
+        def post(operation: str, payload: dict, auth: dict) -> tuple[int, dict]:
+            body = json.dumps(payload).encode()
+            return self.post_webhook_http(
+                self.app, body,
+                {**auth, "Content-Type": "application/json", "Content-Length": str(len(body))},
+                path=f"/teams/updates/{operation}",
+            )
+
+        self.assertEqual(post("claim", {}, {})[0], 401)
+        self.app.store.initialize()
+        first = post("claim", {}, workflow)[1]["delivery"]
+        self.assertEqual(first["payload"]["phase"], "acknowledged")
+        self.assertEqual(
+            first["payload"]["reply_target_message_id"],
+            payload["teams"].get("reply_to_message_id") or payload["teams"]["root_message_id"],
+        )
+        self.assertIsNone(post("claim", {}, workflow)[1]["delivery"])
+        with self.app.store._connect() as connection:
+            connection.execute(
+                "UPDATE teams_deliveries SET lease_until = ? WHERE delivery_id = ?",
+                ("2000-01-01T00:00:00Z", first["delivery_id"]),
+            )
+        self.app.store.initialize()
+        self.assertIsNone(post("claim", {}, workflow)[1]["delivery"])
+        incident_id = response["incident"]["incident_id"]
+        audit = self.app.handle_admin_get_incident_audit(admin, incident_id)
+        self.assertEqual(audit["teams_deliveries"][0]["status"], "uncertain")
+
+        receipt = {"delivery_id": first["delivery_id"], "attempt": first["attempt"]}
+        self.assertEqual(post("reconcile", {**receipt, "status": "pending"}, workflow)[0], 401)
+        self.assertEqual(post("reconcile", {**receipt, "status": "pending"}, admin)[0], 200)
+        retry = post("claim", {}, workflow)[1]["delivery"]
+        self.assertEqual(retry["delivery_id"], first["delivery_id"])
+        self.assertEqual(retry["attempt"], first["attempt"] + 1)
+        self.assertEqual(post("report", {**receipt, "status": "delivered"}, workflow)[0], 409)
+        receipt.update(attempt=retry["attempt"], status="delivered")
+        self.assertEqual(post("report", receipt, workflow)[0], 200)
+        self.assertEqual(post("report", receipt, workflow)[0], 200)
+        diagnosis = post("claim", {}, workflow)[1]["delivery"]
+        self.assertEqual(diagnosis["payload"]["phase"], "diagnosis")
+        diagnosis_receipt = {
+            "delivery_id": diagnosis["delivery_id"], "attempt": diagnosis["attempt"]
+        }
+        self.assertEqual(post("report", {
+            **diagnosis_receipt, "status": "failed"
+        }, workflow)[0], 200)
+        self.assertIsNone(post("claim", {}, workflow)[1]["delivery"])
+        self.assertEqual(post("reconcile", {
+            **diagnosis_receipt, "status": "delivered"
+        }, admin)[0], 200)
+        self.assertEqual(post("claim", {}, workflow)[1]["delivery"]["payload"]["phase"], "resolved")
 
     def test_http_webhook_rejects_oversized_body_before_read(self) -> None:
         settings = Settings(
@@ -1350,6 +1488,10 @@ class ApplicationTestCase(unittest.TestCase):
             result={"ok": True},
             verification={"outcome_status": "resolved"},
         )
+        while delivery := self.app.store.claim_teams_delivery():
+            self.app.store.report_teams_delivery(
+                delivery["delivery_id"], delivery["attempt"], "delivered"
+            )
         self.age_incident_rows(incident_id, "2026-01-01T00:00:00Z")
 
         preview = self.app.store.cleanup_retention(
@@ -1380,6 +1522,10 @@ class ApplicationTestCase(unittest.TestCase):
             result={"ok": True},
             verification={"outcome_status": "resolved"},
         )
+        while delivery := self.app.store.claim_teams_delivery():
+            self.app.store.report_teams_delivery(
+                delivery["delivery_id"], delivery["attempt"], "delivered"
+            )
         self.age_incident_rows(incident_id, "2026-01-01T00:00:00Z")
 
         result = self.app.store.cleanup_retention(
@@ -1524,6 +1670,99 @@ class ApplicationTestCase(unittest.TestCase):
         )["metrics"]
         self.assertEqual(metrics["webhook.accepted"], 2)
         self.assertEqual(metrics["incident.duplicate"], 1)
+
+    def test_older_event_remains_duplicate_after_incident_update(self) -> None:
+        payload = self.load_fixture("edge_down.json")
+        newer_payload = {**payload, "event_id": "newer-event"}
+        headers = {"X-HCWW-Workflow-Secret": "test-secret"}
+
+        for event in (payload, newer_payload):
+            status, response = self.app.handle_webhook(
+                headers=headers, body=json.dumps(event).encode("utf-8")
+            )
+            self.assertEqual(status, 202)
+            self.assertFalse(response.get("duplicate", False))
+
+        self.app.store.initialize()
+        status, replay = self.app.handle_webhook(
+            headers=headers, body=json.dumps(payload).encode("utf-8")
+        )
+        self.assertEqual(status, 202)
+        self.assertTrue(replay["duplicate"])
+        self.assertEqual(replay["incident"]["source_event_id"], "newer-event")
+        self.assertEqual(self.fetch_calls, {"https://hcww.net/": 2})
+
+    def test_incident_jobs_preserve_each_accepted_event_snapshot(self) -> None:
+        payload = self.load_fixture("edge_down.json")
+        newer_payload = {**payload, "event_id": "newer-event"}
+        headers = {"X-HCWW-Workflow-Secret": "test-secret"}
+
+        for event in (payload, newer_payload, payload):
+            status, _ = self.app.handle_webhook(
+                headers=headers, body=json.dumps(event).encode("utf-8")
+            )
+            self.assertEqual(status, 202)
+
+        self.app.store.initialize()
+        with self.app.store._connect() as connection:
+            jobs = connection.execute(
+                "SELECT * FROM incident_jobs ORDER BY job_id"
+            ).fetchall()
+
+        self.assertEqual(
+            [job["source_event_id"] for job in jobs],
+            [payload["event_id"], newer_payload["event_id"]],
+        )
+        for job in jobs:
+            snapshot = json.loads(job["incident_json"])
+            self.assertEqual(snapshot["source_event_id"], job["source_event_id"])
+            self.assertNotIn("raw_payload", snapshot)
+            self.assertIsNotNone(job["completed_at"])
+
+    def test_older_timestamp_cannot_replace_accepted_event(self) -> None:
+        payload = self.load_fixture("edge_down.json")
+        payload["betterstack"]["check_timestamp"] = "2026-11-01T09:00:00-06:00"
+        headers = {"X-HCWW-Workflow-Secret": "test-secret"}
+        _, first = self.app.handle_webhook(
+            headers, json.dumps(payload).encode(), enqueue_only=True
+        )
+        older = {**payload, "event_id": "older-event", "betterstack": {
+            **payload["betterstack"], "check_timestamp": "2026-11-01T14:59:59Z"
+        }}
+        _, response = self.app.handle_webhook(
+            headers, json.dumps(older).encode(), enqueue_only=True
+        )
+        self.assertEqual(response["reason"], "stale_event")
+        self.assertEqual(response["incident"]["source_event_id"], payload["event_id"])
+        self.assertTrue(self.app.process_next_job())
+        self.assertFalse(self.app.process_next_job())
+        self.assertEqual(response["incident"]["incident_id"], first["incident"]["incident_id"])
+
+    def test_new_event_during_diagnostics_blocks_old_event_remediation(self) -> None:
+        payload = self.load_fixture("edge_down.json")
+        payload["betterstack"]["monitor_url"] = "https://hcww.net/redeploy-fail/"
+        headers = {"X-HCWW-Workflow-Secret": "test-secret"}
+        _, response = self.app.handle_webhook(
+            headers, json.dumps(payload).encode(), enqueue_only=True
+        )
+        newer = {**payload, "event_id": "newer-event"}
+
+        def fetch_and_enqueue(url: str, timeout_seconds: float) -> dict:
+            self.app.handle_webhook(
+                headers, json.dumps(newer).encode(), enqueue_only=True
+            )
+            return self.fake_fetch(url, timeout_seconds)
+
+        self.diagnostics.fetch = fetch_and_enqueue
+        self.assertTrue(self.app.process_next_job())
+        incident_id = response["incident"]["incident_id"]
+        incident = self.app.get_incident(incident_id)
+        self.assertEqual(incident["source_event_id"], "newer-event")
+        self.assertEqual(incident["action_attempts"], [])
+        self.assertIn(
+            "incident.superseded",
+            [event["event_type"] for event in self.app.store.list_audit_events(incident_id)],
+        )
 
     def test_concurrent_duplicate_event_is_processed_once(self) -> None:
         payload = self.load_fixture("edge_down.json")
@@ -2004,7 +2243,7 @@ class ApplicationTestCase(unittest.TestCase):
             "audit_events": [
                 {"event_type": "incident.received"},
                 {"event_type": "incident.triaged"},
-                {"event_type": "incident.resolved"},
+                {"event_type": "teams.update.resolved"},
             ]
         }
 
@@ -2046,43 +2285,46 @@ class ApplicationTestCase(unittest.TestCase):
         self.assertEqual(request.expected_audit_events, ["incident.received"])
         self.assertEqual(request.repeat, 2)
 
-    def test_drill_harness_replays_payload_file_request_with_fake_http_clients(self) -> None:
-        request = request_from_payload_file(
-            payload_file=Path(__file__).parent / "fixtures" / "recovery.json",
-            expected_status="resolved",
-            expected_duplicate=False,
-            expected_action_count=0,
-            expected_audit_events=["incident.received"],
-        )
-        calls = {"post": 0, "get": 0}
+    def test_drill_harness_can_repeat_recovery_against_the_same_database(self) -> None:
+        get_urls = []
 
         def fake_post(url: str, payload: dict, headers: dict, timeout_seconds: float) -> dict:
-            calls["post"] += 1
-            return {
-                "duplicate": False,
-                "incident": {
-                    "incident_id": 88,
-                    "current_status": "resolved",
-                    "action_attempts": [],
-                },
-            }
+            _, response = self.app.handle_webhook(
+                headers=headers,
+                body=json.dumps(payload).encode("utf-8"),
+                enqueue_only=True,
+            )
+            return response
 
         def fake_get(url: str, headers: dict, timeout_seconds: float) -> dict:
-            calls["get"] += 1
-            return {"audit_events": [{"event_type": "incident.received"}]}
+            get_urls.append(url)
+            incident_id = int(url.split("/incidents/", 1)[1].split("/", 1)[0])
+            if url.endswith("/audit"):
+                return self.app.handle_admin_get_incident_audit(headers, incident_id)
+            self.app.process_next_job()
+            return {
+                "incident": self.app.handle_admin_get_incident(headers, incident_id)
+            }
 
-        result = run_request(
-            request=request,
-            agent_url="http://agent.example.test",
-            workflow_secret="workflow-secret",
-            admin_secret="admin-secret",
-            post=fake_post,
-            get=fake_get,
-        )
+        incident_ids = []
+        for _ in range(2):
+            result = run_scenario(
+                scenario=SCENARIOS["self-recovery"],
+                agent_url="http://agent.example.test",
+                workflow_secret="test-secret",
+                admin_secret="admin-secret",
+                post=fake_post,
+                get=fake_get,
+            )
 
-        self.assertEqual(calls, {"post": 1, "get": 1})
-        self.assertEqual(result["scenario"], "recovery")
-        self.assertTrue(all(check["ok"] for check in result["checks"]))
+            self.assertTrue(result["responses"][0]["processing_pending"])
+            incident_id = result["responses"][0]["incident"]["incident_id"]
+            incident_ids.append(incident_id)
+            incident_url = f"http://agent.example.test/incidents/{incident_id}"
+            self.assertEqual(get_urls[-2:], [incident_url, f"{incident_url}/audit"])
+            self.assertTrue(all(check["ok"] for check in result["checks"]), result["checks"])
+
+        self.assertNotEqual(*incident_ids)
 
     def test_drill_harness_dry_run_prints_request_without_secret(self) -> None:
         request = request_from_payload_file(
@@ -2113,7 +2355,9 @@ class ApplicationTestCase(unittest.TestCase):
         payload_file.write_text(json.dumps(validation_example_payload()))
         output = io.StringIO()
 
-        with redirect_stdout(output):
+        with redirect_stdout(output), patch(
+            "tools.drill_agent.run_request", side_effect=URLError("connection refused")
+        ):
             exit_code = drill_main(
                 [
                     "--payload-file",
@@ -2121,12 +2365,38 @@ class ApplicationTestCase(unittest.TestCase):
                     "--expect-audit-event",
                     "incident.received",
                     "--strict",
+                    "--json",
                 ]
             )
 
         body = json.loads(output.getvalue())
         self.assertEqual(exit_code, 1)
         self.assertEqual(body["drills"][0]["checks"][0]["name"], "request")
+
+    def test_drill_cli_summarizes_results_and_shows_only_failed_checks(self) -> None:
+        result = {
+            "scenario": "self-recovery",
+            "final_incident": {"current_status": "resolved", "action_attempts": []},
+            "checks": [
+                {"name": "current_status", "ok": True},
+                {"name": "duplicate", "ok": False, "expected": False, "actual": True},
+            ],
+        }
+        output = io.StringIO()
+
+        with redirect_stdout(output), patch(
+            "tools.drill_agent.run_request", return_value=result
+        ):
+            exit_code = drill_main(["--scenario", "self-recovery", "--strict"])
+
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(
+            output.getvalue().splitlines(),
+            [
+                "FAIL self-recovery (1/2 checks passed, incident resolved, remediation attempts: 0)",
+                "  duplicate — expected False, got True",
+            ],
+        )
 
     def test_drill_cli_dry_run_uses_payload_file(self) -> None:
         payload_file = Path(self.temp_dir.name) / "custom_payload.json"

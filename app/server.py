@@ -4,6 +4,7 @@ import json
 import hmac
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Event, Thread
 from typing import Any, Dict, Optional
 from urllib.parse import urlparse
 
@@ -16,7 +17,7 @@ from app.notifier import AGENT_MESSAGE_MARKER, SUPPORTED_PHASES, TeamsNotifier
 from app.redaction import redact_data
 from app.remediation import RemediationEngine
 from app.schema import PayloadValidationError, describe_webhook_schema, validate_webhook_payload
-from app.store import IncidentStore
+from app.store import IncidentStore, SupersededIncidentEvent
 from app.structured_logging import StructuredLogger
 from app.url_policy import URLPolicyError, validate_public_url
 
@@ -57,7 +58,7 @@ class IncidentAgentApplication:
         }
 
     def handle_webhook(
-        self, headers: Dict[str, str], body: bytes
+        self, headers: Dict[str, str], body: bytes, *, enqueue_only: bool = False
     ) -> tuple[int, Dict[str, Any]]:
         try:
             self._validate_secret(headers)
@@ -121,26 +122,60 @@ class IncidentAgentApplication:
                     "status": "accepted",
                     "duplicate": True,
                     "classification": None,
-                    "incident": claim["incident"],
+                    "incident": self._redact_incident(duplicate_incident) if enqueue_only else claim["incident"],
+                    "processing_pending": self.store.incident_job_pending(validated["event_id"]),
                 },
             )
 
         incident = claim["incident"]
+        if claim["outcome"] == "stale":
+            return HTTPStatus.ACCEPTED, {
+                "status": "accepted",
+                "ignored": True,
+                "reason": "stale_event",
+                "incident": self._redact_incident(incident),
+                "processing_pending": False,
+            }
         self.logger.info(
             "incident.claimed",
             incident_id=incident["incident_id"],
             outcome=claim["outcome"],
             current_status=incident["current_status"],
         )
-        incident = self._process_incident(incident)
+        if enqueue_only:
+            incident = self._redact_incident(incident)
+        else:
+            started = self.store.start_incident_job(validated["event_id"])
+            incident = self._process_claimed_event(incident, interrupted=not started)
+            self.store.complete_incident_job(validated["event_id"])
         return (
             HTTPStatus.ACCEPTED,
             {
                 "status": "accepted",
                 "classification": classification,
                 "incident": incident,
+                "processing_pending": enqueue_only,
             },
         )
+
+    def process_next_job(self) -> bool:
+        job = self.store.start_next_incident_job()
+        if job is None:
+            return False
+        self._process_claimed_event(job["incident"], interrupted=job["interrupted"])
+        self.store.complete_incident_job(job["source_event_id"])
+        return True
+
+    def run_worker(self, stop: Event) -> None:
+        while not stop.is_set():
+            try:
+                if self.process_next_job():
+                    continue
+            except Exception:
+                self.logger.warning("incident.worker_failed")
+                stop.wait(5)
+                continue
+            stop.wait(0.25)
 
     def list_incidents(self) -> Dict[str, Any]:
         return {"incidents": self.store.list_incidents()}
@@ -164,7 +199,7 @@ class IncidentAgentApplication:
         self, headers: Dict[str, str], incident_id: int
     ) -> Optional[Dict[str, Any]]:
         self._validate_admin_secret(headers)
-        incident = self.store.get_incident(incident_id)
+        incident = self.store.get_incident_with_job_status(incident_id)
         if incident is None:
             return None
         return self._redact_incident(incident)
@@ -176,6 +211,7 @@ class IncidentAgentApplication:
         if self.store.get_incident(incident_id) is None:
             return None
         return {
+            "teams_deliveries": self.store.list_teams_deliveries(incident_id),
             "audit_events": [
                 self._redact_audit_event(event)
                 for event in self.store.list_audit_events(incident_id)
@@ -185,6 +221,39 @@ class IncidentAgentApplication:
     def handle_admin_metrics(self, headers: Dict[str, str]) -> Dict[str, Any]:
         self._validate_admin_secret(headers)
         return {"metrics": self.metrics.snapshot()}
+
+    def handle_teams_delivery(
+        self, operation: str, headers: Dict[str, str], body: bytes
+    ) -> tuple[int, Dict[str, Any]]:
+        reconcile = operation == "reconcile"
+        if reconcile:
+            self._validate_admin_secret(headers)
+        else:
+            if not self.settings.workflow_shared_secret:
+                raise PermissionError("Workflow shared secret is not configured")
+            self._validate_secret(headers)
+        try:
+            payload = json.loads(body)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise PayloadValidationError("Invalid JSON body") from exc
+        if not isinstance(payload, dict):
+            raise PayloadValidationError("Expected a JSON object")
+        if operation == "claim":
+            return HTTPStatus.OK, {"delivery": self.store.claim_teams_delivery()}
+
+        delivery_id = payload.get("delivery_id")
+        attempt = payload.get("attempt")
+        status = payload.get("status")
+        allowed = ("delivered", "pending") if reconcile else ("delivered", "failed", "uncertain")
+        if (
+            type(delivery_id) is not int or not 0 < delivery_id <= 2**63 - 1
+            or type(attempt) is not int or not 0 < attempt <= 2**63 - 1
+            or status not in allowed
+        ):
+            raise PayloadValidationError("Invalid delivery ID, attempt, or status")
+        if not self.store.report_teams_delivery(delivery_id, attempt, status, reconcile=reconcile):
+            return HTTPStatus.CONFLICT, {"error": "Delivery attempt is missing or no longer current"}
+        return HTTPStatus.OK, {"delivery_id": delivery_id, "status": status}
 
     def schema_document(self) -> Dict[str, Any]:
         schema = describe_webhook_schema()
@@ -298,6 +367,11 @@ class IncidentAgentApplication:
             "v1_decision": "workflow_managed_threaded_replies",
             "fallback_mode": "webhook_non_threaded_adaptive_card",
             "supported_phases": SUPPORTED_PHASES,
+            "workflow_delivery": {
+                "claim": "/teams/updates/claim",
+                "report": "/teams/updates/report",
+                "reconcile": "/teams/updates/reconcile",
+            },
             "workflow_reply_target": "reply_target_message_id",
             "agent_marker": AGENT_MESSAGE_MARKER,
         }
@@ -323,7 +397,31 @@ class IncidentAgentApplication:
         haystack = " ".join(str(value) for value in marker_fields if value is not None)
         return AGENT_MESSAGE_MARKER in haystack
 
-    def _process_incident(self, incident: Dict[str, Any]) -> Dict[str, Any]:
+    def _process_claimed_event(
+        self, incident: Dict[str, Any], *, interrupted: bool
+    ) -> Dict[str, Any]:
+        incident_id = incident["incident_id"]
+        source_event_id = incident["source_event_id"]
+        if interrupted:
+            self.store.mark_interrupted_actions_uncertain(incident_id)
+        try:
+            current = self.store.get_incident(incident_id)
+            if current is None or current["source_event_id"] != source_event_id:
+                raise SupersededIncidentEvent(source_event_id)
+            if interrupted and self.store.has_terminal_teams_update(source_event_id):
+                return current
+            return self._process_incident(incident, interrupted=interrupted)
+        except SupersededIncidentEvent:
+            self.store.add_audit_event(
+                incident_id=incident_id,
+                event_type="incident.superseded",
+                summary="Stopped processing an event superseded by a newer alert",
+                details={"source_event_id": source_event_id},
+            )
+            return self.store.get_incident(incident_id) or incident
+
+    def _process_incident(self, incident: Dict[str, Any], *, interrupted: bool = False) -> Dict[str, Any]:
+        source_event_id = incident["source_event_id"]
         acknowledged = self.notifier.send_incident_update(
             incident=incident,
             phase="acknowledged",
@@ -333,7 +431,8 @@ class IncidentAgentApplication:
             ),
             details={"current_status": incident["current_status"]},
         )
-        self.store.add_audit_event(
+        self.store.record_teams_update(
+            source_event_id=source_event_id,
             incident_id=incident["incident_id"],
             event_type="teams.update.acknowledged",
             summary="Queued Teams acknowledgement update",
@@ -349,6 +448,7 @@ class IncidentAgentApplication:
 
         if incident["current_status"] != "resolved":
             incident = self.store.transition_incident_status(
+                source_event_id=source_event_id,
                 incident_id=incident["incident_id"],
                 new_status="diagnosing",
                 summary="Diagnostics started",
@@ -377,7 +477,8 @@ class IncidentAgentApplication:
             message=diagnostic_results["summary"],
             details=diagnostic_results,
         )
-        self.store.add_audit_event(
+        self.store.record_teams_update(
+            source_event_id=source_event_id,
             incident_id=incident["incident_id"],
             event_type="teams.update.diagnosis",
             summary="Queued Teams diagnosis update",
@@ -391,48 +492,60 @@ class IncidentAgentApplication:
             posted=diagnosis_update["posted"],
         )
 
-        if diagnostic_results["outcome_status"] != "resolved":
-            if self.settings.remediation_disabled:
+        uncertain_action = any(
+            attempt["status"] in {"started", "uncertain"}
+            for attempt in self.store.list_action_attempts(incident["incident_id"])
+        )
+        if diagnostic_results["outcome_status"] != "resolved" or uncertain_action:
+            if self.settings.remediation_disabled or interrupted or uncertain_action:
+                if uncertain_action:
+                    reason = "Provider action outcome is uncertain"
+                elif interrupted:
+                    reason = "Interrupted job requires operator review before remediation"
+                else:
+                    reason = "Global remediation kill switch is enabled"
                 operator_guidance = select_escalation_guidance(
                     incident,
                     {
                         **diagnostic_results,
                         "remediation": {
-                            "reason": "Global remediation kill switch is enabled",
+                            "reason": reason,
                         },
                     },
                 )
                 disabled_details = {
-                    "reason": "Global remediation kill switch is enabled",
-                    "remediation_disabled": True,
+                    "reason": reason,
+                    "remediation_disabled": self.settings.remediation_disabled,
+                    "interrupted": interrupted,
+                    "uncertain_action": uncertain_action,
                     "operator_guidance": operator_guidance,
                 }
-                incident = self.store.transition_incident_status(
-                    incident_id=incident["incident_id"],
-                    new_status="escalated",
-                    summary="Remediation skipped because kill switch is enabled",
-                    details=disabled_details,
-                )
                 disabled_update = self.notifier.send_incident_update(
                     incident=incident,
                     phase="escalated",
                     message=(
-                        "Automated remediation is disabled by the global kill switch; "
+                        f"{reason}. "
                         f"next step: {operator_guidance['recommended_next_step']}"
                     ),
                     details=disabled_details,
                 )
-                self.store.add_audit_event(
+                incident = self.store.record_teams_update(
+                    source_event_id=source_event_id,
                     incident_id=incident["incident_id"],
                     event_type="teams.update.escalated",
-                    summary="Queued Teams kill-switch escalation update",
+                    summary="Queued Teams escalation update",
                     details=disabled_update,
+                    transition={
+                        "new_status": "escalated",
+                        "summary": reason,
+                        "details": disabled_details,
+                    },
                 )
                 self.metrics.increment("incident.escalated")
                 self.logger.warning(
                     "incident.escalated",
                     incident_id=incident["incident_id"],
-                    reason="remediation_disabled",
+                    reason=operator_guidance["failure_mode"],
                     recommended_next_step=operator_guidance["recommended_next_step"],
                 )
                 self.logger.info(
@@ -459,12 +572,6 @@ class IncidentAgentApplication:
                     "cooldown_seconds": self.settings.remediation_cooldown_seconds,
                     "operator_guidance": operator_guidance,
                 }
-                incident = self.store.transition_incident_status(
-                    incident_id=incident["incident_id"],
-                    new_status="escalated",
-                    summary="Remediation skipped due to cooldown",
-                    details=cooldown_details,
-                )
                 cooldown_update = self.notifier.send_incident_update(
                     incident=incident,
                     phase="escalated",
@@ -474,11 +581,17 @@ class IncidentAgentApplication:
                     ),
                     details=cooldown_details,
                 )
-                self.store.add_audit_event(
+                incident = self.store.record_teams_update(
+                    source_event_id=source_event_id,
                     incident_id=incident["incident_id"],
                     event_type="teams.update.escalated",
                     summary="Queued Teams cooldown escalation update",
                     details=cooldown_update,
+                    transition={
+                        "new_status": "escalated",
+                        "summary": "Remediation skipped due to cooldown",
+                        "details": cooldown_details,
+                    },
                 )
                 self.metrics.increment("incident.escalated")
                 self.logger.warning(
@@ -502,23 +615,23 @@ class IncidentAgentApplication:
                 incident_id=incident["incident_id"],
                 incident_type=incident["incident_type"],
             )
-            incident = self.store.transition_incident_status(
-                incident_id=incident["incident_id"],
-                new_status="remediating",
-                summary="Automated remediation started",
-                details={"reason": "Initial diagnostics did not recover the incident"},
-            )
             remediation_start_update = self.notifier.send_incident_update(
                 incident=incident,
                 phase="remediation_started",
                 message="Automated remediation is starting.",
                 details={"incident_type": incident["incident_type"]},
             )
-            self.store.add_audit_event(
+            incident = self.store.record_teams_update(
+                source_event_id=source_event_id,
                 incident_id=incident["incident_id"],
                 event_type="teams.update.remediation_started",
                 summary="Queued Teams remediation start update",
                 details=remediation_start_update,
+                transition={
+                    "new_status": "remediating",
+                    "summary": "Automated remediation started",
+                    "details": {"reason": "Initial diagnostics did not recover the incident"},
+                },
             )
             self.logger.info(
                 "teams.update_queued",
@@ -551,23 +664,23 @@ class IncidentAgentApplication:
                     details=step,
                 )
 
-            incident = self.store.transition_incident_status(
-                incident_id=incident["incident_id"],
-                new_status="verifying",
-                summary="Verification started after remediation",
-                details={"attempt_count": len(remediation_result["steps"])},
-            )
             verification_update = self.notifier.send_incident_update(
                 incident=incident,
                 phase="verifying",
                 message="Verification is running after automated remediation.",
                 details=remediation_result["final_verification"],
             )
-            self.store.add_audit_event(
+            incident = self.store.record_teams_update(
+                source_event_id=source_event_id,
                 incident_id=incident["incident_id"],
                 event_type="teams.update.verifying",
                 summary="Queued Teams verifying update",
                 details=verification_update,
+                transition={
+                    "new_status": "verifying",
+                    "summary": "Verification started after remediation",
+                    "details": {"attempt_count": len(remediation_result["steps"])},
+                },
             )
             self.logger.info(
                 "teams.update_queued",
@@ -591,7 +704,8 @@ class IncidentAgentApplication:
                 message=remediation_result["reason"],
                 details=remediation_result,
             )
-            self.store.add_audit_event(
+            self.store.record_teams_update(
+                source_event_id=source_event_id,
                 incident_id=incident["incident_id"],
                 event_type="teams.update.remediation_completed",
                 summary="Queued Teams remediation completed update",
@@ -615,25 +729,24 @@ class IncidentAgentApplication:
                 incident,
                 final_result_details,
             )
-        incident = self.store.transition_incident_status(
-            incident_id=incident["incident_id"],
-            new_status=final_status,
-            summary=f"Incident moved to {final_status}",
-            details=final_result_details,
-            resolved=final_status == "resolved",
-        )
-
         final_update = self.notifier.send_incident_update(
             incident=incident,
             phase=final_status,
             message=self._final_update_message(final_status, diagnostic_results, final_result_details),
             details=final_result_details,
         )
-        self.store.add_audit_event(
+        incident = self.store.record_teams_update(
+            source_event_id=source_event_id,
             incident_id=incident["incident_id"],
             event_type=f"teams.update.{final_status}",
             summary=f"Queued Teams {final_status} update",
             details=final_update,
+            transition={
+                "new_status": final_status,
+                "summary": f"Incident moved to {final_status}",
+                "details": final_result_details,
+                "resolved": final_status == "resolved",
+            },
         )
         log_level = self.logger.info if final_status == "resolved" else self.logger.warning
         log_level(
@@ -730,7 +843,13 @@ def create_http_handler(app: IncidentAgentApplication):
 
         def do_POST(self) -> None:
             parsed = urlparse(self.path)
-            if parsed.path != "/webhooks/teams/betterstack":
+            delivery_operations = {
+                "/teams/updates/claim": "claim",
+                "/teams/updates/report": "report",
+                "/teams/updates/reconcile": "reconcile",
+            }
+            operation = delivery_operations.get(parsed.path)
+            if parsed.path != "/webhooks/teams/betterstack" and operation is None:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Route not found"})
                 return
 
@@ -802,7 +921,11 @@ def create_http_handler(app: IncidentAgentApplication):
 
             body = self.rfile.read(content_length)
             try:
-                status_code, response = app.handle_webhook(dict(self.headers), body)
+                headers = dict(self.headers)
+                if operation is None:
+                    status_code, response = app.handle_webhook(headers, body, enqueue_only=True)
+                else:
+                    status_code, response = app.handle_teams_delivery(operation, headers, body)
                 self._send_json(status_code, response)
             except PermissionError as exc:
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"error": str(exc)})
@@ -838,4 +961,13 @@ def run(settings: Optional[Settings] = None) -> None:
         f"HCWW incident agent listening on http://{app.settings.host}:{app.settings.port}",
         flush=True,
     )
-    server.serve_forever()
+    stop = Event()
+    app.store.mark_interrupted_actions_uncertain()
+    worker = Thread(target=app.run_worker, args=(stop,), name="incident-worker", daemon=True)
+    worker.start()
+    try:
+        server.serve_forever()
+    finally:
+        stop.set()
+        server.server_close()
+        worker.join(timeout=5)

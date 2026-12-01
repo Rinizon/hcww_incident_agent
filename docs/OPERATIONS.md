@@ -196,6 +196,11 @@ python3 tools/drill_agent.py \
   --strict
 ```
 
+Drills print a one-line summary per scenario with the check count, final incident
+status, and remediation attempt count when available. Failed checks appear below
+the summary. Add `--json` for the full results, including responses and audit
+events. The `--list` and `--dry-run` commands emit JSON.
+
 Inspect a drill payload without posting it:
 
 ```bash
@@ -223,11 +228,14 @@ python3 tools/drill_agent.py \
 Available drills:
 
 - `self-recovery`: recovery fixture should resolve without action attempts
-- `dns-failure`: DNS failure fixture should escalate without mutation
+- `dns-failure`: DNS alert fixture exercises live diagnostics without mutation. The final status depends on the live checks.
 - `contact-down`: contact fixture exercises contact-path diagnostics
 - `edge-cache-purge`: edge fixture exercises cache-purge eligibility when enabled
 - `failed-redeploy`: persistent edge fixture exercises cache purge plus redeploy escalation when both playbooks are enabled
 - `duplicate-event`: sends the same event twice and expects duplicate suppression on replay
+
+Built-in scenarios generate fresh event and incident IDs for each run.
+Payload-file replays preserve the IDs in the supplied fixture.
 
 Recommended drill sequence:
 
@@ -244,6 +252,12 @@ provide `--admin-secret`; otherwise strict mode fails with an `audit_available`
 check.
 
 ## Teams Workflow Contract
+
+HTTP 202 confirms the event was durably queued. Incident processing continues
+in a background worker. Run one service instance per SQLite database. Strict
+drills should supply the admin secret so the harness can wait for completion.
+An interrupted job reruns diagnostics and escalates if the failure persists,
+with mutations suppressed for that job.
 
 The workflow should `POST` to:
 
@@ -279,7 +293,7 @@ Payload requirements:
 V1 Teams posting decision:
 
 - production uses workflow-managed threaded replies
-- the agent returns and audits a workflow payload for each lifecycle phase
+- the agent persists and audits a workflow payload for each lifecycle phase
 - the workflow posts `text` as a reply to `reply_target_message_id`
 - `reply_target_message_id` is `reply_to_message_id` when present, otherwise `root_message_id`
 - direct webhook mode can post Adaptive Cards, but should not be treated as authoritative threaded reply behavior
@@ -294,6 +308,41 @@ Agent update payload fields:
 - `details.operator_guidance`: escalation-only recommended next step and checklist
 - `teams`: original Teams context
 - `reply_target_message_id`: message ID the workflow should reply to
+
+### Claim and report workflow deliveries
+
+Run a scheduled Teams workflow that sends JSON requests with the same workflow
+secret used for alert intake. Repeat the claim step until the response contains
+`"delivery": null`.
+
+1. Send `POST /teams/updates/claim` with `{}`. The response contains a
+   `delivery` with `delivery_id`, `attempt`, `lease_until`, and `payload`.
+2. Post `payload.text` as a reply using `payload.teams` and
+   `payload.reply_target_message_id`. Keep the agent marker in the text. Include
+   the delivery ID in the reply so operators can look up a post after a timeout.
+3. Send `POST /teams/updates/report` with the original delivery ID and attempt.
+   For example:
+
+   ```json
+   {"delivery_id": 42, "attempt": 1, "status": "delivered"}
+   ```
+
+Use `delivered` after Teams confirms the post, `failed` when Teams confirms it
+did not post, and `uncertain` when the result is ambiguous. Retrying a report
+with the same attempt and status is safe. A stale attempt returns HTTP 409.
+If a workflow claim times out, an in-flight delivery becomes uncertain after
+five minutes. Automatic claims never retry an uncertain or failed delivery.
+Later phases for that thread wait while other threads can continue.
+
+Inspect `teams_deliveries` on the authenticated incident audit endpoint for
+the delivery ID, attempt count, and state. After checking the Teams thread,
+send `POST /teams/updates/reconcile` with the admin secret and the same JSON
+fields. Use `delivered` if the reply exists, or `pending` to retry only after
+confirming the reply is absent and the original workflow run has stopped.
+Leave an inconclusive delivery uncertain.
+
+The drill harness validates that lifecycle phases were queued. Use the actual
+Teams workflow in staging to verify posts arrive in the originating thread.
 
 ## Deployment Checklist
 
@@ -315,7 +364,9 @@ network, while the proxy owns public exposure.
 Required proxy behavior:
 
 - terminate TLS with a valid certificate and redirect HTTP to HTTPS
-- forward only `POST /webhooks/teams/betterstack` from the public internet
+- expose only `POST /webhooks/teams/betterstack`, `POST /teams/updates/claim`,
+  and `POST /teams/updates/report` to the Teams workflow
+- keep `POST /teams/updates/reconcile` private alongside the admin endpoints
 - keep admin endpoints such as `/incidents`, `/incidents/:incident_id/audit`, and `/metrics` private or IP-restricted
 - preserve the request body unchanged and forward `Content-Type`, `Content-Length`, and `X-HCWW-Workflow-Secret`
 - enforce request body limits at or below `HCWW_MAX_WEBHOOK_BODY_BYTES`
@@ -338,7 +389,12 @@ location = /webhooks/teams/betterstack {
     proxy_set_header X-Forwarded-Proto https;
 }
 
-location ~ ^/(incidents|metrics) {
+location ~ ^/teams/updates/(claim|report)$ {
+    limit_except POST { deny all; }
+    proxy_pass http://127.0.0.1:8787;
+}
+
+location ~ ^/(incidents|metrics|teams/updates/reconcile) {
     allow 203.0.113.10;
     deny all;
     proxy_pass http://127.0.0.1:8787;
@@ -600,6 +656,25 @@ The current implementation includes:
 - Run a restore drill after backup or retention policy changes
 - Check that Teams delivery is still functioning after any workflow or connector changes
 - Revalidate Cloudflare and deploy credentials after rotation
+
+## Reconcile an Interrupted Provider Action
+
+An interrupted action appears as `uncertain` in the incident's action attempts.
+Further automated mutations for that incident are blocked while any action
+remains uncertain. Review provider activity using the attempt ID, timestamp,
+and target. Use `succeeded` only when the provider confirms success and use
+`failed` when it confirms failure or confirms the action did not run. Leave
+the action uncertain if the evidence is inconclusive.
+
+Record the confirmed outcome with a non-secret provider activity reference:
+
+```bash
+python3 tools/reconcile_action.py --action-id 42 --outcome failed --evidence "Provider activity ref 123"
+```
+
+For Compose, run the command with `docker compose exec incident-agent`.
+The command records an audit event. The action still counts toward the
+retry limit, and the cooldown applies from the time of reconciliation.
 
 ## Incident Handling Notes
 

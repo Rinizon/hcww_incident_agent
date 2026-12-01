@@ -322,6 +322,8 @@ class RemediationEngine:
 
         for step in steps:
             action_id = self._start_step_attempt(incident, step)
+            if self.store is not None and action_id is None:
+                continue
             action_error = None
             try:
                 action_result = self._run_step(incident, step)
@@ -377,7 +379,7 @@ class RemediationEngine:
                 }
 
         return {
-            "attempted": True,
+            "attempted": bool(attempts),
             "resolved": verification["outcome_status"] == "resolved",
             "reason": "Remediation attempts exhausted without verified recovery",
             "steps": attempts,
@@ -398,11 +400,15 @@ class RemediationEngine:
     ) -> Optional[int]:
         if self.store is None:
             return None
-        return self.store.start_action_attempt(
+        return self.store.reserve_action_attempt(
             incident_id=incident["incident_id"],
             playbook_name=step["playbook"],
             action_type=step["action_type"],
             inputs=step["inputs"],
+            source_event_id=incident["source_event_id"],
+            max_playbook_retries=self.settings.max_playbook_retries,
+            max_remediation_attempts=self.settings.max_remediation_attempts,
+            cooldown_seconds=self.settings.remediation_cooldown_seconds,
         )
 
     def _complete_step_attempt(

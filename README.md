@@ -12,7 +12,7 @@ Version 1 is implemented as a release candidate. The codebase is ready for
 staging and supervised production drills before unattended remediation is
 enabled.
 
-See [docs/SPEC.md](/Users/rkane/repos/hcww_incident_agent/docs/SPEC.md) for the current security hardening implementation spec.
+See [docs/SPEC.md](/Users/rkane/repos/hcww_incident_agent/docs/SPEC.md) for the release backlog and acceptance criteria.
 
 ## Implemented Capabilities
 

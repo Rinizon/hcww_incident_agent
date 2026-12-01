@@ -4,12 +4,14 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional
 from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin
 from urllib.request import Request, urlopen
+from uuid import uuid4
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -63,16 +65,16 @@ SCENARIOS: Dict[str, DrillScenario] = {
         expected_status="resolved",
         expected_duplicate=False,
         expected_action_count=0,
-        expected_audit_events=["incident.received", "incident.triaged", "incident.resolved"],
+        expected_audit_events=["incident.received", "incident.triaged", "teams.update.resolved"],
     ),
     "dns-failure": DrillScenario(
         name="dns-failure",
-        description="DNS failure should escalate without mutating playbooks.",
+        description="DNS alert runs live diagnostics without mutating playbooks.",
         fixture_name="dns_failure.json",
-        expected_status="escalated",
+        expected_status=None,
         expected_duplicate=False,
         expected_action_count=0,
-        expected_audit_events=["incident.received", "incident.triaged", "incident.escalated"],
+        expected_audit_events=["incident.received", "incident.triaged", "incident.diagnostics_completed"],
     ),
     "contact-down": DrillScenario(
         name="contact-down",
@@ -128,10 +130,16 @@ def load_payload_file(path: Path) -> Dict[str, Any]:
 
 
 def request_from_scenario(scenario: DrillScenario) -> DrillRequest:
+    payload = load_payload(scenario)
+    run_id = uuid4().hex
+    # Isolate each run while keeping deliveries within the run identical.
+    payload["event_id"] = f"{payload['event_id']}-{run_id}"
+    for key in ("incident_id", "alert_id"):
+        payload["betterstack"][key] = f"{payload['betterstack'][key]}-{run_id}"
     return DrillRequest(
         name=scenario.name,
         description=scenario.description,
-        payload=load_payload(scenario),
+        payload=payload,
         expected_status=scenario.expected_status,
         expected_duplicate=scenario.expected_duplicate,
         expected_action_count=scenario.expected_action_count,
@@ -221,15 +229,24 @@ def run_request(
     for _ in range(request.repeat):
         responses.append(post(webhook_url, request.payload, headers, timeout_seconds))
 
-    final_response = responses[-1]
+    final_response = dict(responses[-1])
     incident = final_response.get("incident") or {}
     audit = None
     if admin_secret and incident.get("incident_id"):
-        audit_url = urljoin(
-            agent_url.rstrip("/") + "/",
-            f"incidents/{incident['incident_id']}/audit",
+        admin_headers = {"X-HCWW-Admin-Secret": admin_secret}
+        incident_url = urljoin(
+            agent_url.rstrip("/") + "/", f"incidents/{incident['incident_id']}"
         )
-        audit = get(audit_url, {"X-HCWW-Admin-Secret": admin_secret}, timeout_seconds)
+        if final_response.get("processing_pending"):
+            deadline = time.monotonic() + timeout_seconds
+            while (remaining := deadline - time.monotonic()) > 0:
+                incident = get(incident_url, admin_headers, remaining)["incident"]
+                if not incident.get("processing_pending", True):
+                    break
+                time.sleep(min(0.25, max(0, deadline - time.monotonic())))
+            final_response["processing_pending"] = incident.get("processing_pending", True)
+            final_response["incident"] = incident
+        audit = get(f"{incident_url}/audit", admin_headers, timeout_seconds)
 
     return {
         "scenario": request.name,
@@ -270,6 +287,22 @@ def evaluate_request_result(
 ) -> List[Dict[str, Any]]:
     incident = response.get("incident") or {}
     checks = []
+    if response.get("processing_pending"):
+        checks.append({
+            "name": "processing_completed",
+            "ok": False,
+            "hint": "The incident was still queued or running when the wait ended.",
+        })
+    elif audit is not None and audit.get("teams_deliveries"):
+        phases = {delivery["phase"] for delivery in audit["teams_deliveries"]}
+        terminal = incident.get("current_status")
+        expected_phases = {"acknowledged", "diagnosis", terminal}
+        checks.append({
+            "name": "teams_updates_queued",
+            "expected": sorted(phase for phase in expected_phases if phase is not None),
+            "actual": sorted(phases),
+            "ok": expected_phases <= phases,
+        })
     if request.expected_status is not None:
         checks.append(
             {
@@ -367,6 +400,35 @@ def list_scenarios(scenarios: Iterable[DrillScenario]) -> List[Dict[str, Any]]:
     ]
 
 
+def print_results(results: List[Dict[str, Any]], *, as_json: bool) -> None:
+    if as_json:
+        print(json.dumps({"drills": results}, indent=2, sort_keys=True))
+        return
+
+    for result in results:
+        checks = result["checks"]
+        failures = [check for check in checks if not check["ok"]]
+        outcome = "FAIL" if failures else "PASS" if checks else "NO CHECKS"
+        details = [f"{len(checks) - len(failures)}/{len(checks)} checks passed"]
+        incident = result.get("final_incident") or {}
+        if incident.get("current_status"):
+            details.append(f"incident {incident['current_status']}")
+        if "action_attempts" in incident:
+            details.append(f"remediation attempts: {len(incident['action_attempts'] or [])}")
+        print(f"{outcome} {result['scenario']} ({', '.join(details)})")
+
+        if result.get("error"):
+            print(f"  {result['error']}")
+            continue
+        for check in failures:
+            message = f"  {check['name']}"
+            if "expected" in check and "actual" in check:
+                message += f" — expected {check['expected']!r}, got {check['actual']!r}"
+            if check.get("hint"):
+                message += f". {check['hint']}"
+            print(message)
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Replay supervised HCWW incident agent drills.")
     parser.add_argument("--agent-url", default="http://127.0.0.1:8787")
@@ -382,6 +444,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--dry-run", action="store_true", help="Print outbound request details without posting.")
     parser.add_argument("--print-payload", action="store_true", help="Alias for --dry-run.")
     parser.add_argument("--list", action="store_true", help="List available drills and exit.")
+    parser.add_argument("--json", action="store_true", help="Print full drill results as JSON.")
     parser.add_argument("--strict", action="store_true", help="Exit non-zero when expectations fail.")
     parser.add_argument("--timeout", type=float, default=10)
     args = parser.parse_args(argv)
@@ -414,7 +477,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "error": str(exc),
                 "checks": [{"name": "payload_file", "ok": False, "actual": str(exc)}],
             }
-            print(json.dumps({"drills": [result]}, indent=2, sort_keys=True))
+            print_results([result], as_json=args.json or args.dry_run or args.print_payload)
             return 1 if args.strict else 0
     else:
         requests = [request_from_scenario(scenario) for scenario in selected]
@@ -461,7 +524,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         failed = failed or any(not check.get("ok") for check in checks)
         results.append(result)
 
-    print(json.dumps({"drills": results}, indent=2, sort_keys=True))
+    print_results(results, as_json=args.json)
     return 1 if args.strict and failed else 0
 
 
