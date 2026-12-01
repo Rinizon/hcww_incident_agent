@@ -359,7 +359,16 @@ Teams workflow in staging to verify posts arrive in the originating thread.
 
 Run the Python service behind a production reverse proxy or ingress. The app
 should listen on a private interface such as `127.0.0.1` or a private container
-network, while the proxy owns public exposure.
+network, while the proxy owns public exposure. Compose publishes the service
+at `127.0.0.1:8787` for a reverse proxy on the same host. Place a containerized
+proxy on a private network with the agent and remove its host port mapping.
+
+Public diagnostics validate the configured origin before DNS and before each
+redirect request. Connections use the checked public address and verify TLS
+against the URL hostname. The diagnostic timeout applies to the full HTTP
+probe, including DNS and redirects. Each probe follows at most five redirects
+and inspects up to 256 KiB of response content. The stored diagnostic excerpt
+has its own smaller limit.
 
 Required proxy behavior:
 
@@ -383,6 +392,7 @@ proxy_send_timeout 15s;
 proxy_read_timeout 30s;
 
 location = /webhooks/teams/betterstack {
+    limit_except POST { deny all; }
     proxy_pass http://127.0.0.1:8787;
     proxy_set_header Host $host;
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -394,12 +404,21 @@ location ~ ^/teams/updates/(claim|report)$ {
     proxy_pass http://127.0.0.1:8787;
 }
 
-location ~ ^/(incidents|metrics|teams/updates/reconcile) {
+location ~ ^/(incidents(?:/[0-9]+(?:/audit)?)?|metrics|teams/updates/reconcile)$ {
     allow 203.0.113.10;
     deny all;
     proxy_pass http://127.0.0.1:8787;
 }
+
+location / {
+    return 404;
+}
 ```
+
+In staging, verify the three workflow POST routes through the proxy with
+synthetic credentials and confirm other methods are denied. From outside the
+admin allowlist, verify the admin and reconciliation routes are denied and the
+agent port is unreachable directly.
 
 If the proxy supports source allowlists for Teams Workflows or Power Automate,
 enable them in staging first. Keep shared-secret authentication enabled even

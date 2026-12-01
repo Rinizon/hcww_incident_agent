@@ -10,7 +10,7 @@ services:
       HCWW_AGENT_PORT: 8787
       HCWW_AGENT_DB_PATH: /app/data/agent_state.db
     ports:
-      - "8787:8787"
+      - "127.0.0.1:8787:8787"
     volumes:
       - hcww-agent-data:/app/data
 

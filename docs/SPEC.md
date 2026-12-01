@@ -49,19 +49,19 @@ and duplicate event 3/3.
 
 ## P0. Tighten network boundaries
 
-- [ ] Bind Compose to loopback for a host reverse proxy, or use a private network
-  for a containerized proxy. Align the runbook with the chosen default.
-- [ ] Validate every diagnostic redirect before following it. Enforce the public
-  IP policy against the destination actually used for each connection, while
-  preserving hostname and TLS certificate verification.
-- [ ] Set bounds on redirect hops, response bytes, and total probe duration.
-  Keep the diagnostic excerpt limit separate from the bytes inspected for
-  expected content.
+- [x] Bind Compose to loopback for a host reverse proxy and document the
+  containerized proxy option.
+- [x] Validate redirects before following them and connect to a checked public
+  IP while preserving hostname and TLS certificate verification.
+- [x] Bound redirect hops, response bytes, and total probe duration. Separate
+  the diagnostic excerpt from the bytes inspected for expected content.
+- [ ] Verify the deployed staging proxy exposes only the three intended
+  workflow POST routes publicly and restricts direct and admin access.
 
-**Acceptance.** Verify that only the intended webhook route is publicly
-reachable through the proxy. Use controlled transport tests to verify that a
-disallowed origin or address is rejected before a connection and that oversized
-or slow responses terminate within the configured limits.
+**Local acceptance.** Compose configuration validates. Controlled transport
+tests exercise redirect and address rejection before connection, response and
+redirect limits, marker matching beyond the excerpt, and the total deadline
+on a trickling response.
 
 ## P0. Verify recovery before closing incidents
 

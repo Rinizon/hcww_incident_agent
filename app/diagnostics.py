@@ -1,15 +1,13 @@
 from __future__ import annotations
 
-import socket
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional
-from urllib.error import HTTPError
 from urllib.parse import urljoin, urlparse
-from urllib.request import Request, urlopen
 
 from app.config import Settings
-from app.url_policy import URLPolicyError, validate_public_url
+from app.diagnostic_transport import fetch_public_url, resolve_public_addresses
+from app.url_policy import DEFAULT_ALLOWED_PUBLIC_ORIGINS, URLPolicyError, validate_public_url
 
 
 FetchFn = Callable[[str, float], Dict[str, Any]]
@@ -17,43 +15,12 @@ ResolveFn = Callable[[str], List[str]]
 
 
 def default_fetch(url: str, timeout_seconds: float) -> Dict[str, Any]:
-    start = time.monotonic()
-    request = Request(url, headers={"User-Agent": "hcww-incident-agent/0.1"})
-    try:
-        response = urlopen(request, timeout=timeout_seconds)
-    except HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
-        latency_ms = int((time.monotonic() - start) * 1000)
-        return {
-            "ok": False,
-            "status_code": exc.code,
-            "final_url": exc.geturl(),
-            "headers": dict(exc.headers.items()),
-            "body_excerpt": body[:2000],
-            "latency_ms": latency_ms,
-        }
-
-    with response:
-        body = response.read().decode("utf-8", errors="replace")
-        latency_ms = int((time.monotonic() - start) * 1000)
-        return {
-            "ok": 200 <= response.status < 400,
-            "status_code": response.status,
-            "final_url": response.geturl(),
-            "headers": dict(response.headers.items()),
-            "body_excerpt": body[:2000],
-            "latency_ms": latency_ms,
-        }
+    return fetch_public_url(url, timeout_seconds, tuple(DEFAULT_ALLOWED_PUBLIC_ORIGINS.split(",")))
 
 
-def default_resolve(hostname: str) -> List[str]:
-    infos = socket.getaddrinfo(hostname, None, type=socket.SOCK_STREAM)
-    addresses = []
-    for info in infos:
-        address = info[4][0]
-        if address not in addresses:
-            addresses.append(address)
-    return addresses
+def default_resolve(hostname: str, timeout_seconds: float = 5) -> List[str]:
+    addresses = resolve_public_addresses(hostname, time.monotonic() + timeout_seconds)
+    return list(dict.fromkeys(address[4][0] for address in addresses))
 
 
 @dataclass
@@ -111,12 +78,17 @@ class DiagnosticEngine:
         if not hostname:
             return {"ok": False, "error": "Missing hostname", "addresses": []}
         try:
-            addresses = self.resolve(hostname)
+            addresses = (
+                default_resolve(hostname, self.settings.diagnostic_timeout_seconds)
+                if self.resolve is default_resolve else self.resolve(hostname)
+            )
             return {"ok": bool(addresses), "addresses": addresses}
         except Exception as exc:  # pragma: no cover - exercised with fake resolver in tests
             return {"ok": False, "error": str(exc), "addresses": []}
 
-    def _run_http_check(self, url: str, expected_text: str) -> Dict[str, Any]:
+    def _run_http_check(
+        self, url: str, expected_text: str, *, expected_action: str = ""
+    ) -> Dict[str, Any]:
         try:
             validate_public_url(
                 url,
@@ -127,9 +99,17 @@ class DiagnosticEngine:
             return {"ok": False, "error": str(exc)}
 
         try:
-            result = self.fetch(url, self.settings.diagnostic_timeout_seconds)
+            timeout = self.settings.diagnostic_timeout_seconds
+            result = (
+                fetch_public_url(url, timeout, self.settings.allowed_public_origin_values)
+                if self.fetch is default_fetch else self.fetch(url, timeout)
+            )
         except Exception as exc:  # pragma: no cover - exercised with fake fetcher in tests
             return {"ok": False, "error": str(exc)}
+
+        inspected_body = result.pop("inspected_body", result.get("body_excerpt", ""))
+        if expected_action:
+            result["form_action_present"] = expected_action in inspected_body
 
         final_url = result.get("final_url")
         if isinstance(final_url, str) and final_url:
@@ -144,10 +124,9 @@ class DiagnosticEngine:
                 result["error"] = str(exc)
                 return result
 
-        body_excerpt = result.get("body_excerpt", "")
         expected_text_present = None
         if expected_text:
-            expected_text_present = expected_text in body_excerpt
+            expected_text_present = expected_text in inspected_body
             result["ok"] = bool(result.get("ok")) and expected_text_present
 
         result["expected_text_present"] = expected_text_present
@@ -189,12 +168,11 @@ class DiagnosticEngine:
         contact_url = urljoin(base_url, "/contact/")
         thanks_url = urljoin(base_url, "/contact/thanks/")
         expected_action = self.settings.contact_form_expected_action
-        contact_result = self._run_http_check(contact_url, self.settings.smoke_check_expected_text)
+        contact_result = self._run_http_check(
+            contact_url, self.settings.smoke_check_expected_text, expected_action=expected_action
+        )
         thanks_result = self._run_http_check(thanks_url, self.settings.smoke_check_expected_text)
-        body_excerpt = contact_result.get("body_excerpt", "")
-        form_action_present = None
-        if expected_action:
-            form_action_present = expected_action in body_excerpt
+        form_action_present = contact_result.pop("form_action_present", False) if expected_action else None
 
         ok = bool(contact_result.get("ok")) and bool(thanks_result.get("ok"))
         if form_action_present is not None:
